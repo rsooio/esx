@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package",
   "name": "esx",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "main": "src/index.ts",
@@ -10,14 +10,18 @@
     "test": "node --test",
     "test:coverage": "node --test --experimental-test-coverage",
     "typecheck": "tsc --noEmit",
-    "server": "node cli.ts --server"
+    "server": "node cli.ts --server",
+    "ast": "node ast.ts"
   },
   "dependencies": {
+    "@npmcli/arborist": "^10.0.5",
     "acorn": "^8.15.0",
-    "acorn-walk": "^8.3.5"
+    "acorn-walk": "^8.3.5",
+    "magic-string": "^1.4.5"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
+    "@types/npmcli__arborist": "^6.3.3",
     "typescript": "^6.0.3"
   },
   "engines": {

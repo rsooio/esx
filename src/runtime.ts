@@ -1,174 +1,114 @@
-import { readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { inspect } from "node:util";
-import { compile } from "./transform.ts";
-import { modulesSpecifier } from "./module.ts";
-
-const arraySort = Array.prototype.sort;
-const arrayForEach = Array.prototype.forEach;
-const objectKeys = Object.keys;
-const hasOwn = Object.prototype.hasOwnProperty;
-const URLConstructor = URL;
-
-const inspectOptions = {
-  colors: false,
-  depth: 4,
-  maxArrayLength: 100,
-  breakLength: 100,
-};
-
-const evaluate = Function(
-  "code",
-  "val",
-  "def",
-  "set",
-  "__import",
-  "__importDynamic",
-  "require",
-  "__dirname",
-  "__filename",
-  "module",
-  "exports",
-  "return eval(code)",
-) as (...args: any[]) => any;
-
-export type Namespace = {
-  id: string;
-  scope: Record<string, any>;
-  variables: Record<string, string>;
-  exports: Record<string, any>;
-};
+import { basename, dirname, extname, join } from "node:path";
+import Arborist from "@npmcli/arborist";
+import { readdir, readFile } from "node:fs/promises";
+import { transpile } from "./transpile.ts";
+import { PackageManager } from "./module.ts";
 
 export type RuntimeOptions = {
-  cwd: string;
-};
+  // global scope for the runtime, defaults to globalThis
+  global?: Record<string, any>;
+
+  // import a module, return the module's scope and exports
+  import?(specifier: string, parent?: string): Promise<object | undefined>;
+
+  // load a module, return the module's code as string
+  load?(url: string): Promise<string>;
+
+  // support for importing npm packages, for example: "npm:lodash@4.17.21"
+  npm?: string | Arborist.Options
+}
 
 export class Runtime {
   private readonly options: RuntimeOptions;
-  private readonly namespaces = new Map<string, Namespace>();
+  private readonly evaluate: (...args: any[]) => any;
+  private readonly args: Record<string, any> = {};
+  private readonly modules = new Map<string, object>();
+  private readonly pm: PackageManager | null = null;
 
-  constructor(options: RuntimeOptions) {
+  constructor(options: RuntimeOptions = {}) {
+    if (options.npm) {
+      if (typeof options.npm === "string") options.npm = { path: options.npm };
+      this.pm = new PackageManager(options.npm);
+    }
+    options.global = Object.create(options.global ?? globalThis);
     this.options = options;
+    this.args = {
+      __import: this.import.bind(this),
+    }
+    this.evaluate = Function(
+      ...Object.keys(this.args),
+      "scope",
+      "code",
+      "return eval(code)",
+    ) as (...args: any[]) => any;
   }
 
-  async eval(source: string, id = "") {
-    const { code } = compile(source, id, this.ns(id).variables, {
-      completion: true,
-    });
-    console.debug(`Evaluating code in namespace ${id}:\n${code}`);
-
-    const dir = id.startsWith("file://")
-      ? dirname(fileURLToPath(id))
-      : this.options.cwd;
-    const require = createRequire(pathToFileURL(join(dir, "__esx__.js")));
-    const __dirname = dir;
-    const __filename = join(dir, "__esx__.js");
-    const module = { exports: {} };
-    const exports = module.exports;
-    const args = [
-      this.val.bind(this),
-      this.def.bind(this),
-      this.set.bind(this),
-      this.import.bind(this),
-      this.import.bind(this),
-      require,
-      __dirname,
-      __filename,
-      module,
-      exports,
-    ];
-    const sourceURL = `//# sourceURL=${(id || "esx").replace(/[\r\n\u2028\u2029]/g, " ")}`;
-    const fn = evaluate(
-      `(async function() { ${code}\n})\n${sourceURL}`,
-      ...args,
-    );
-
-    return inspect(await fn.call(globalThis), inspectOptions);
+  async eval(source: string, module: string) {
+    const scope = this.modules.getOrInsert(module, this.global);
+    const code = transpile(source, module);
+    return this.evaluate(...Object.values(this.args), scope, code)
+      .then((result: { value?: unknown }) => result?.value);
   }
 
-  vals(id: string) {
-    return this.ns(id).scope;
+  vals(specifier: string) {
+    return this.modules.get(specifier) ?? {};
   }
 
   list() {
-    return arraySort.call([...this.namespaces.keys()]);
+    return [...this.modules.keys()];
   }
 
-  resolve(id: string, source: string) {
-    if (!source.startsWith(".") && !source.startsWith("/")) return source;
-    const url = id.startsWith("file://") ? id : `file://${process.cwd()}/`;
-    return new URLConstructor(source, url).href; // TODO: show user friendly error
+  resolve(specifier: string, parent?: string) {
+    if (specifier.startsWith("esx:")) return specifier;
+    if (parent?.startsWith("esx:")) parent = undefined;
+    if (specifier.startsWith("npm:")) {
+      if (!this.pm) throw new Error("NPM support is not enabled");
+      return this.pm.resolve(specifier.slice(4));
+    }
+    try {
+      return import.meta.resolve(specifier, parent);
+    } catch {
+      throw new Error(`Cannot resolve module specifier: ${specifier}`);
+    }
   }
 
   /*
-   * Load a module into the current namespace.
-   *
-   * @param id The current namespace ID. must be a file URL.
+   * TODO: support for loading modules with different extensions
+   * {<none>}  => {js,ts,jsx,tsx,mjs,cjs}
+   * {js}      => {js,ts,jsx,tsx,mjs,cjs}
+   * {jsx}     => {jsx,tsx}
+   * {ts}      => {ts,tsx}
+   * {<other>} => {<other>}
    */
-  async load(id: string, source: string) {
-    console.debug(`Loading module ${source} into namespace ${id}`);
-    if (!source.startsWith("file://")) {
-      throw new Error(`Module must be a local file: ${source}`);
+  async load(url: string) {
+    if (this.options.load) return this.options.load(url);
+    const { pathname } = new URL(url);
+    const files = await readdir(dirname(pathname));
+    if (files.includes(basename(pathname))) return readFile(pathname, "utf8");
+    const base = basename(pathname, extname(pathname));
+    const targets = files.filter((file) => file.startsWith(base + "."));
+    if (targets.length === 0) throw new Error(`Module not found: ${url}`);
+    if (targets.length > 1) throw new Error(`Multiple modules found: ${url}`);
+    return readFile(join(dirname(pathname), targets[0]), "utf8");
+  }
+
+  private get global() {
+    return Object.create(this.options.global ?? globalThis);
+  }
+
+  private async import(specifier: string, parent: string) {
+    const url = this.resolve(specifier, parent);
+    if (this.modules.has(url)) return this.modules.get(url)!;
+    const module = await this.options.import?.(specifier, parent);
+    if (module) return (this.modules.set(url, module), module);
+    if (this.pm && specifier.startsWith("npm:")) {
+      await this.pm.install(specifier.slice(4).split("/", 1)[0]);
     }
-    await this.eval(await readFile(new URLConstructor(source), "utf-8"), id);
-  }
-
-  private ns(id: string) {
-    let ns = this.namespaces.get(id);
-    if (!ns) {
-      ns = { id, scope: {}, variables: {}, exports: {} };
-      this.namespaces.set(id, ns);
-    }
-    return ns;
-  }
-
-  private val(id: string, name: string, source?: string) {
-    if (source === undefined) {
-      if (!hasOwn.call(this.ns(id).scope, name)) {
-        throw new ReferenceError(`${name} is not defined in ${basename(id)}`);
-      }
-      return this.ns(id).scope[name];
-    }
-    const ns = this.ns(this.module(id, source));
-    if (name === "*") return ns.scope;
-    return ns.exports[name] ?? ns.scope[name];
-  }
-
-  private def(id: string, name: string, value: any) {
-    const ns = this.ns(id);
-    ns.scope[name] = value;
-    ns.exports[name] = value;
-  }
-
-  private set(id: string, name: string, value: any) {
-    this.def(id, name, value);
-    return value;
-  }
-
-  private async import(id: string, source: string) {
-    const specifier = this.module(id, source);
-    const loaded = this.namespaces.has(specifier);
-    if (loaded) return this.namespaces.get(specifier)!.scope;
-    const ns = this.ns(specifier);
-    if (specifier.startsWith("file://")) {
-      await this.load(specifier, specifier);
-      return ns.scope;
+    if (url.startsWith("file://") && !url.includes("node_modules")) {
+      await this.eval(await this.load(url), url);
     } else {
-      const module = await import(specifier);
-      ns.scope = module;
-      arrayForEach.call(objectKeys(module), (name) => {
-        ns.exports[name] = module[name];
-      });
-      return module;
+      this.modules.set(url, Object.assign(this.global, await import(url)));
     }
-  }
-
-  private module(id: string, source: string) {
-    const specifier = this.resolve(id, source);
-    const direct = /^file:\/\/|^node:|^data:/.test(specifier);
-    if (!direct) return modulesSpecifier(id, specifier);
-    return specifier;
+    return this.modules.get(url)!;
   }
 }
