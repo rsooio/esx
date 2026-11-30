@@ -1,8 +1,8 @@
 import { basename } from "node:path";
 import Arborist from "@npmcli/arborist";
-import { Transpiler } from "./transform.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { transpile } from "./scope.ts";
 
 type Value<T = any> = {
   value: T;
@@ -26,11 +26,11 @@ export type RuntimeOptions = {
 }
 
 export class Runtime {
-  private readonly transpiler = new Transpiler();
   private readonly options: RuntimeOptions;
   private readonly evaluate: (...args: any[]) => any;
   private readonly args: Record<string, any> = {};
-  private readonly modules = new Map<string, Module>();
+  // private readonly modules = new Map<string, Module>();
+  private readonly modules = new Map<string, object>();
   private readonly arborist: Arborist | null = null;
 
   constructor(options: RuntimeOptions = {}) {
@@ -44,24 +44,21 @@ export class Runtime {
     this.args = {
       ...options.global,
       __import: this.import.bind(this),
-      val: this.val.bind(this),
-      def: this.def.bind(this),
     }
     this.evaluate = Function(
       ...Object.keys(this.args),
+      "scope",
       "code",
       "return eval(code)",
     ) as (...args: any[]) => any;
   }
 
-  eval(source: string, file: string) {
-    const code = this.transpiler.transpile(source, file, true);
-
-    const sourceURL = `//# sourceURL=${(file).replace(/[\r\n\u2028\u2029]/g, " ")}`;
-    const runtimeCode = `(async function() {\n${code}})\n${sourceURL}`;
-    console.debug(`Evaluating code in file ${file}:\n${runtimeCode}`);
-    const result = this.evaluate(...Object.values(this.args), runtimeCode);
-    return result.call(globalThis);
+  async eval(source: string, file: string) {
+    const scope = this.modules.get(file) ?? Object.create(globalThis);
+    if (!this.modules.has(file)) this.modules.set(file, scope);
+    const code = transpile(source, basename(file));
+    console.debug(`Evaluating:\n${code}\n`);
+    return (await this.evaluate(...Object.values(this.args), scope, code)).value;
   }
 
   vals(specifier: string) {
@@ -138,29 +135,5 @@ export class Runtime {
     if (!node) return;
     // TODO: use package config to resolve instead of just returning the path
     return [nodes.values().toArray()[0].path, ...rest].join("/");
-  }
-
-  private val(id: string, name: string, source?: string) {
-    const module = this.modules.get(source ? this.resolve(id, source) : id);
-    if (module?.[name]) {
-      if (source && !module[name].exported) {
-        throw new ReferenceError(`${name} is not exported from ${basename(id)}`);
-      }
-      return name === "*" ? { value: module } : module[name];
-    }
-    const value = (globalThis as any)[name];
-    if (value) return { value };
-    if (source) {
-      throw new ReferenceError(`Module ${source} is not loaded`);
-    } else {
-      throw new ReferenceError(`${name} is not defined`);
-    }
-  }
-
-  private def(id: string, name: string, exported = false) {
-    const module = this.modules.get(id) ?? {};
-    if (!this.modules.has(id)) this.modules.set(id, module);
-    module[name] = { exported, value: undefined };
-    return module[name];
   }
 }
