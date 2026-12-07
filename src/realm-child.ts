@@ -63,7 +63,7 @@ async function handle(message: any) {
         send({
           type: "result",
           id,
-          value: runtime.resolve(ns, specifier),
+          value: runtime.resolve(specifier, ns),
         });
         break;
       }

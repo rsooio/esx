@@ -1,22 +1,15 @@
 import { basename } from "node:path";
 import Arborist from "@npmcli/arborist";
-import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { transpile } from "./scope.ts";
-
-type Value<T = any> = {
-  value: T;
-  exported?: boolean;
-};
-
-type Module = Record<string, Value>;
+import { transpile } from "./transpile.ts";
+import { PackageManager } from "./module.ts";
 
 export type RuntimeOptions = {
-  // global variables to be injected into the runtime environment
+  // global scope for the runtime, defaults to globalThis
   global?: Record<string, any>;
 
   // import a module, return the module's scope and exports
-  import?(specifier: string, parent: string): Promise<Record<string, any> | undefined>;
+  import?(specifier: string, parent?: string): Promise<object | undefined>;
 
   // load a module, return the module's code as string
   load?(url: string): Promise<string>;
@@ -29,20 +22,17 @@ export class Runtime {
   private readonly options: RuntimeOptions;
   private readonly evaluate: (...args: any[]) => any;
   private readonly args: Record<string, any> = {};
-  // private readonly modules = new Map<string, Module>();
   private readonly modules = new Map<string, object>();
-  private readonly arborist: Arborist | null = null;
+  private readonly pm: PackageManager | null = null;
 
   constructor(options: RuntimeOptions = {}) {
     if (options.npm) {
       if (typeof options.npm === "string") options.npm = { path: options.npm };
-      options.npm.savePrefix = ""; // match exact version, not ^ or ~
-      this.arborist = new Arborist(options.npm);
-      this.arborist.loadActual(); // TODO: handle errors and async
+      this.pm = new PackageManager(options.npm);
     }
+    options.global = Object.create(options.global ?? globalThis);
     this.options = options;
     this.args = {
-      ...options.global,
       __import: this.import.bind(this),
     }
     this.evaluate = Function(
@@ -53,12 +43,11 @@ export class Runtime {
     ) as (...args: any[]) => any;
   }
 
-  async eval(source: string, file: string) {
-    const scope = this.modules.get(file) ?? Object.create(globalThis);
-    if (!this.modules.has(file)) this.modules.set(file, scope);
-    const code = transpile(source, basename(file));
-    console.debug(`Evaluating:\n${code}\n`);
-    return (await this.evaluate(...Object.values(this.args), scope, code)).value;
+  async eval(source: string, specifier: string) {
+    const scope = this.modules.getOrInsert(specifier, this.global);
+    const code = transpile(source, basename(specifier));
+    // console.debug(`Evaluating:\n${code}\n`);
+    return (await this.evaluate(...Object.values(this.args), scope, code))?.value;
   }
 
   vals(specifier: string) {
@@ -69,71 +58,44 @@ export class Runtime {
     return [...this.modules.keys()];
   }
 
-  resolve(specifier: string, parent: string, async?: false): string
-  resolve(specifier: string, parent: string, async: true): Promise<string>
-  resolve(specifier: string, parent: string, async = false) {
-    if (specifier.startsWith("esx:")) return specifier.slice(4);
+  resolve(specifier: string, parent?: string) {
+    if (specifier.startsWith("esx:")) return specifier;
+    if (parent?.startsWith("esx:")) parent = undefined;
     if (specifier.startsWith("npm:")) {
-      if (!this.arborist) throw new Error("NPM support is not enabled");
-      const resolved = this.resolveNpm(specifier);
-      if (resolved) return resolved;
-      if (async) return this.install(specifier);
-      throw new Error(`Cannot resolve ${specifier}`);
+      if (!this.pm) throw new Error("NPM support is not enabled");
+      return this.pm.resolve(specifier.slice(4));
     }
-    return import.meta.resolve(specifier, parent);
+    try {
+      return import.meta.resolve(specifier, parent);
+    } catch {
+      throw new Error(`Cannot resolve module specifier: ${specifier}`);
+    }
   }
 
-  async load(specifier: string, file: string) {
-    if (!this.modules.has(specifier)) this.modules.set(specifier, {});
-    const code = await (this.options.load?.(file) ?? readFile(file, "utf8"));
-    return this.eval(code, specifier);
+  async load(specifier: string, module: string) {
+    const url = this.resolve(specifier, module);
+    const code = await (this.options.load?.(url) ?? readFile(url, "utf8"));
+    this.eval(code, specifier);
   }
 
-  /*
-   * Make sure a module is loaded and evaluated, if not already done.
-   *
-   * @param specifier The module specifier, can be a file URL or a package name.
-   * @param parent The parent module specifier, used for resolving relative paths.
-   */
-  private async import(parent: string, specifier: string) {
-    if (this.modules.has(specifier)) return;
-    const url = await this.resolve(specifier, parent, true);
+  private get global() {
+    return Object.create(this.options.global ?? globalThis);
+  }
+
+  private async import(specifier: string, parent?: string) {
+    const url = this.resolve(specifier, parent);
+    if (this.modules.has(url)) return this.modules.get(url)!;
+    const module = await this.options.import?.(specifier, parent);
+    if (module) return (this.modules.set(url, module), module);
+    if (this.pm && specifier.startsWith("npm:")) {
+      await this.pm.install(specifier.slice(4).split("/", 1)[0]);
+    }
     if (url.startsWith("file://") && !url.includes("node_modules")) {
-      await this.load(specifier, url);
+      const code = await (this.options.load?.(url) ?? readFile(url, "utf8"));
+      this.eval(code, specifier);
     } else {
-      const module = await import(url)
-      const values: Module = {};
-      for (const name in module) {
-        values[name] = { value: values[name], exported: true };
-      }
-      this.modules.set(url, values);
+      this.modules.set(url, Object.assign(this.global, await import(url)));
     }
-  }
-
-  private async install(specifier: string) {
-    assert(this.arborist, "NPM support is not enabled");
-    assert(specifier.startsWith("npm:"), "Specifier must start with 'npm:'");
-    await this.arborist.loadActual();
-    let resolved = this.resolveNpm(specifier);
-    if (resolved) return resolved; // try to resolve again
-    const pkg = specifier.slice(4, specifier.indexOf("/"));
-    await this.arborist.reify({ add: [pkg] });
-    resolved = this.resolveNpm(specifier);
-    assert(resolved, `Failed to install ${specifier}`);
-    return resolved;
-  }
-
-  private resolveNpm(specifier: string) {
-    assert(this.arborist, "NPM support is not enabled");
-    assert(specifier.startsWith("npm:"), "Specifier must start with 'npm:'");
-
-    const [pkg, ...rest] = specifier.slice(4).split("/");
-    const [name, version] = pkg.split("@");
-    if (!this.arborist.actualTree) return;
-    const nodes = [...this.arborist.actualTree?.inventory.query("name", name)];
-    const node = nodes.find((node) => node.version === version);
-    if (!node) return;
-    // TODO: use package config to resolve instead of just returning the path
-    return [nodes.values().toArray()[0].path, ...rest].join("/");
+    return this.modules.get(url)!;
   }
 }
