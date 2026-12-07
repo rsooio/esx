@@ -2,6 +2,7 @@ import type { AnyNode, Expression, Identifier, Literal } from "acorn";
 import { parser } from "./transform.ts";
 import { base } from "acorn-walk";
 import MagicString from "magic-string";
+import { stripTypeScriptTypes } from "node:module";
 
 function nameof(specifier: { name?: string; value?: Literal["value"] }) {
   return specifier.name ?? JSON.stringify(specifier.value);
@@ -52,6 +53,8 @@ const BLOCK = "const _ = scope;{const scope = Object.create(_);";
 const ROOT = BLOCK + "scope[Symbol.for('root')] = scope;"
 
 export function transpile(source: string, file?: string) {
+  source = stripTypeScriptTypes(source);
+
   const ast = parser.parse(source, {
     sourceType: "module",
     ecmaVersion: "latest",
@@ -69,9 +72,10 @@ export function transpile(source: string, file?: string) {
   (function walk(node: AnyNode, ancestors: AnyNode[] = []) {
     switch (node.type) {
       case "FunctionDeclaration":
-        s.prependLeft(node.start, `scope.${node.id?.name ?? "default"} = `);
+        // s.prependLeft(node.start, `scope.${node.id?.name ?? "default"} = `);
+        if (node.id) s.prependLeft(node.start, `scope.${node.id.name} = `);
       case "FunctionExpression":
-        node.start = node.id?.end ?? node.start + 8;
+        node.start = source.indexOf("(", node.start);
       case "ArrowFunctionExpression":
         const index = source.lastIndexOf(")", node.body.start) + 1;
         const gap = source.slice(index, node.body.start);
@@ -91,7 +95,8 @@ export function transpile(source: string, file?: string) {
         }
         break;
       case "ClassDeclaration":
-        s.prependLeft(node.start, `scope.${node.id?.name ?? "default"} = `);
+        // s.prependLeft(node.start, `scope.${node.id?.name ?? "default"} = `);
+        if (node.id) s.prependLeft(node.start, `scope.${node.id.name} = `);
       case "ClassExpression":
         if (node.superClass) walk(node.superClass, [node, ...ancestors]);
         node = node.body;
@@ -141,7 +146,7 @@ export function transpile(source: string, file?: string) {
         s.remove(node.start, node.end);
         s.appendLeft(
           node.start,
-          `{const _ = await __import("${node.source.value}");`,
+          `{const _ = await __import("${node.source.value}", "${file}");`,
         );
         s.appendRight(node.start, "}");
         for (const specifier of node.specifiers) {
@@ -155,6 +160,15 @@ export function transpile(source: string, file?: string) {
         break;
       case "ImportExpression": // TODO: handle options
         s.update(node.start, node.end, `await __import("${node.source}")`);
+        break;
+      case "ExportDefaultDeclaration":
+        s.overwrite(node.start, node.declaration.start, "scope.default = ");
+        break;
+      case "ExportNamedDeclaration": // TODO: support export { foo, bar }
+        s.remove(node.start, node.declaration?.start ?? node.end);
+        break;
+      case "ExportAllDeclaration": // TODO: support export * as
+        s.remove(node.start, node.end);
         break;
     }
     // @ts-expect-error base is a recursive walker
@@ -172,7 +186,8 @@ export function transpile(source: string, file?: string) {
   s.prepend("(async () => {").append("})();");
 
   if (file) s.append(`\n//# sourceURL=${file}`);
-  s.append(`\n//# sourceMappingURL=${s.generateMap({ hires: true }).toUrl()}`);
+  const sourceMap = s.generateMap({ hires: true, includeContent: true });
+  s.append(`\n//# sourceMappingURL=${sourceMap.toUrl()}`);
 
   return s.toString();
 }

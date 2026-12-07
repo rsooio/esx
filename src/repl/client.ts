@@ -1,8 +1,5 @@
 import { start } from "node:repl";
 import { Runtime } from "../runtime.ts";
-import { format, inspect } from "node:util";
-
-const SERVER = true;
 
 let ns = "esx:user";
 
@@ -15,23 +12,14 @@ const repl = start({
   prompt: "",
   preview: false,
   completer: (line, callback) => callback(null, [[], line]),
-  ...(SERVER && {
-    writer: (output) => {
-      const value = inspect(output);
-      return JSON.stringify({ type: "result", value, ns });
-    },
-  }),
   eval: (code, _context, _file, callback) => {
-    if (SERVER) code = JSON.parse(code);
     if (code === "\n") return repl.displayPrompt();
     runtime.eval(code, ns)
       .then((result) => callback(null, result))
       .catch((error) => callback(error, undefined));
   },
   handleError(error) {
-    let message = error instanceof Error ? error.message : String(error);
-    if (SERVER) message = JSON.stringify({ type: "error", message, ns });
-    console.log(message);
+    console.log(error instanceof Error ? error.message : String(error));
     repl.displayPrompt();
     return "ignore";
   },
@@ -65,7 +53,8 @@ repl.defineCommand("load", {
   async action(specifier: string) {
     specifier = specifier.trim() || ns;
     try {
-      await runtime.load(ns, specifier);
+      const url = runtime.resolve(specifier, ns);
+      await runtime.eval(await runtime.load(url), ns);
       console.log(`Loaded module: ${specifier}`);
     } catch (err) {
       console.log(err instanceof Error ? err.message : String(err));

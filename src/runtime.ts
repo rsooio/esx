@@ -1,6 +1,6 @@
-import { basename } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import Arborist from "@npmcli/arborist";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { transpile } from "./transpile.ts";
 import { PackageManager } from "./module.ts";
 
@@ -43,11 +43,11 @@ export class Runtime {
     ) as (...args: any[]) => any;
   }
 
-  async eval(source: string, specifier: string) {
-    const scope = this.modules.getOrInsert(specifier, this.global);
-    const code = transpile(source, basename(specifier));
-    // console.debug(`Evaluating:\n${code}\n`);
-    return (await this.evaluate(...Object.values(this.args), scope, code))?.value;
+  async eval(source: string, module: string) {
+    const scope = this.modules.getOrInsert(module, this.global);
+    const code = transpile(source, module);
+    return this.evaluate(...Object.values(this.args), scope, code)
+      .then((result: { value?: unknown }) => result?.value);
   }
 
   vals(specifier: string) {
@@ -72,17 +72,31 @@ export class Runtime {
     }
   }
 
-  async load(specifier: string, module: string) {
-    const url = this.resolve(specifier, module);
-    const code = await (this.options.load?.(url) ?? readFile(url, "utf8"));
-    this.eval(code, specifier);
+  /*
+   * TODO: support for loading modules with different extensions
+   * {<none>}  => {js,ts,jsx,tsx,mjs,cjs}
+   * {js}      => {js,ts,jsx,tsx,mjs,cjs}
+   * {jsx}     => {jsx,tsx}
+   * {ts}      => {ts,tsx}
+   * {<other>} => {<other>}
+   */
+  async load(url: string) {
+    if (this.options.load) return this.options.load(url);
+    const { pathname } = new URL(url);
+    const files = await readdir(dirname(pathname));
+    if (files.includes(basename(pathname))) return readFile(pathname, "utf8");
+    const base = basename(pathname, extname(pathname));
+    const targets = files.filter((file) => file.startsWith(base + "."));
+    if (targets.length === 0) throw new Error(`Module not found: ${url}`);
+    if (targets.length > 1) throw new Error(`Multiple modules found: ${url}`);
+    return readFile(join(dirname(pathname), targets[0]), "utf8");
   }
 
   private get global() {
     return Object.create(this.options.global ?? globalThis);
   }
 
-  private async import(specifier: string, parent?: string) {
+  private async import(specifier: string, parent: string) {
     const url = this.resolve(specifier, parent);
     if (this.modules.has(url)) return this.modules.get(url)!;
     const module = await this.options.import?.(specifier, parent);
@@ -91,8 +105,7 @@ export class Runtime {
       await this.pm.install(specifier.slice(4).split("/", 1)[0]);
     }
     if (url.startsWith("file://") && !url.includes("node_modules")) {
-      const code = await (this.options.load?.(url) ?? readFile(url, "utf8"));
-      this.eval(code, specifier);
+      await this.eval(await this.load(url), url);
     } else {
       this.modules.set(url, Object.assign(this.global, await import(url)));
     }
